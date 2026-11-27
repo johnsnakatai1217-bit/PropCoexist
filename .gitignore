@@ -1,0 +1,6 @@
+dist/
+build/
+.claude/settings.local.json
+out/
+.vs/
+CMakeUserPresets.json
