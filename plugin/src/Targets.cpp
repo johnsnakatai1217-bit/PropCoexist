@@ -48,6 +48,26 @@ Targets::Result Targets::ReadCategories(const fs::path& aDirectory)
         }
 
         const auto name = json["name"].get<std::string>();
+
+        // .ent paths with an appearance on every entry
+        std::vector<EntityRow> rows;
+        for (const auto& entry : json["entries"])
+        {
+            if (!entry.is_object() || !entry.contains("resourcePath") || !entry["resourcePath"].is_string() ||
+                !entry.contains("appearance") || !entry["appearance"].is_string() ||
+                !Util::EndsWith(Util::Lower(entry["resourcePath"].get<std::string>()), ".ent"))
+            {
+                rows.clear();
+                break;
+            }
+            rows.push_back({name, entry["resourcePath"].get<std::string>(), entry["appearance"].get<std::string>()});
+        }
+        if (!rows.empty())
+        {
+            result.entityRows.insert(result.entityRows.end(), rows.begin(), rows.end());
+            continue;
+        }
+
         std::vector<std::string> paths;
         std::string reason;
         for (const auto& entry : json["entries"])

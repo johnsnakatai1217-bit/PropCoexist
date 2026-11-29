@@ -1,5 +1,6 @@
-// The hooks, the archive collection, the file source, writing through a temporary file and loading the generated
-// archive are copied from AdCoexist (commit b91dac9, plugin/src/Coexist.cpp). Fix bugs in both copies.
+// GameDir, Commit, WriteText and Detach are copied from AdCoexist (commit b91dac9, plugin/src/Coexist.cpp).
+// Fix bugs in both copies. CollectArchives, LoadGenerated and Attach started as copies and differ now (AdCoexist's
+// also notes the ep1 archives, registers its TweakXL file, and logs its ad catalog).
 #include "Coexist.hpp"
 
 #include <Windows.h>
@@ -11,13 +12,13 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <regex>
 #include <set>
 #include <string>
 #include <system_error>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -25,12 +26,11 @@
 #include <nlohmann/json.hpp>
 
 #include "Archive.hpp"
-#include "Chain.hpp"
 #include "Convert.hpp"
-#include "Detect.hpp"
 #include "Naming.hpp"
-#include "Oodle.hpp"
+#include "Pools.hpp"
 #include "Report.hpp"
+#include "Scan.hpp"
 #include "Settings.hpp"
 #include "Targets.hpp"
 #include "Util.hpp"
@@ -44,11 +44,15 @@ constexpr uint32_t InitializeArchivesId = 2892763485;
 constexpr uint32_t LoadArchivesId = 3573367139;
 
 constexpr const wchar_t* ArchiveName = L"props.archive";
-// Our pool files in IRF's data\variantPools start with this. They are removed and written again on every start
+// Our pool files in IRF's data\variantPools start with this. They are removed and written again on every start, and
+// removed when the game exits normally
 constexpr std::string_view PoolPrefix = "PropCoexist-";
-// In our CET mod's folder, shared with the settings screen
+// The pools of the vanilla rows of entity categories that would otherwise have no enabled pool
+constexpr std::string_view KeepOnPrefix = "PropCoexist-KeepOn-";
+// In our CET mod's folder: shared with the settings screen, and pools.tsv for the plugin itself
 constexpr const wchar_t* SettingsName = L"settings.tsv";
 constexpr const wchar_t* StateName = L"state.tsv";
+constexpr const wchar_t* PoolsName = L"pools.tsv";
 
 using InitializeArchives_t = void (*)(RED4ext::ResourceDepot* aDepot);
 using LoadArchives_t = void (*)(RED4ext::ResourceDepot* aDepot, RED4ext::ArchiveGroup& aGroup,
@@ -61,9 +65,24 @@ const RED4ext::v1::Sdk* g_sdk = nullptr;
 void* g_initializeArchivesAddr = nullptr;
 InitializeArchives_t g_initializeArchivesOriginal = nullptr;
 LoadArchives_t g_loadArchives = nullptr;
-// The pool files written at this start, by the archive relative path (for ApplyWeights)
-std::map<std::string, std::vector<fs::path>> g_poolFiles;
 std::vector<std::string> g_problems; // warnings and errors of this start, for the report
+
+// What PropCoexistNative's functions and the exit use while the game runs. Process sets poolDir and previousEnabled
+// when it has read our pools of the last starts, and the rest when it writes the pools
+struct Runtime
+{
+    fs::path poolDir; // IRF's data\variantPools (empty if IRF's folders were not found)
+    // The "enabled" of our mod pools at the last starts, by pool name. Kept in pools.tsv at the exit, so that a pool
+    // not written at this start keeps it too
+    std::map<std::string, bool> previousEnabled;
+    // Our pool files of each mod, by the archive relative path (for ApplyWeights)
+    std::map<std::string, std::vector<fs::path>> poolFiles;
+    // For UpdateKeepOnPools: the vanilla rows of each entity category, and whether a converted mod changes an entity
+    // row at this start
+    std::map<std::string, std::vector<Pools::Variant>> entityCategories;
+    bool entityChanges = false;
+};
+Runtime g_runtime;
 
 // Logs a warning or an error and keeps it for the report
 void Log(bool aError, const char* aFormat, ...)
@@ -96,56 +115,29 @@ fs::path GameDir()
     return fs::path(exe).parent_path().parent_path().parent_path();
 }
 
-// An archive in the mod folders
-struct ModArchive
+fs::path CetModsDir(const fs::path& aGameDir)
 {
-    fs::path path;
-    std::string relative; // relative to the game directory
-    std::unordered_set<uint64_t> hashes;
-};
+    return aGameDir / L"bin" / L"x64" / L"plugins" / L"cyber_engine_tweaks" / L"mods";
+}
+
+// Our CET mod's folder
+fs::path CetDir(const fs::path& aGameDir)
+{
+    return CetModsDir(aGameDir) / L"PropCoexist";
+}
+
+// IRF's CET mod folder
+fs::path IrfDir(const fs::path& aGameDir)
+{
+    return CetModsDir(aGameDir) / L"InfiniteRandomizerFramework";
+}
 
 // The archives loaded by the game, split into mods and vanilla (in group order, which is the priority order)
 struct Archives
 {
-    std::vector<ModArchive> mods;
+    std::vector<Scan::Mod> mods; // relative to the game directory
     std::vector<std::string> vanilla;
     int32_t firstModGroup = -1;
-};
-
-// Reads files by hash from the first archive (in priority order) that contains them
-class FileSource
-{
-public:
-    void Add(const fs::path& aArchive, const std::vector<uint64_t>& aHashes)
-    {
-        for (auto hash : aHashes)
-            m_archiveOf.try_emplace(hash, aArchive);
-    }
-
-    bool Contains(uint64_t aHash) const
-    {
-        return m_archiveOf.contains(aHash);
-    }
-
-    bool ReadOne(uint64_t aHash, Archive::File& aOut) const
-    {
-        const auto it = m_archiveOf.find(aHash);
-        if (it == m_archiveOf.end())
-            return false;
-        const std::unordered_set<uint64_t> only{aHash};
-        std::vector<Archive::File> files;
-        std::string error;
-        if (!Archive::Read(it->second, files, error, &only) || files.empty())
-        {
-            LOG_ERROR("read %s: %s", it->second.string().c_str(), error.c_str());
-            return false;
-        }
-        aOut = std::move(files[0]);
-        return true;
-    }
-
-private:
-    std::unordered_map<uint64_t, fs::path> m_archiveOf;
 };
 
 // Splits the loaded archives into mods (archive\pc\mod, mods\) and vanilla, without reading them yet
@@ -179,7 +171,7 @@ Archives CollectArchives(RED4ext::ResourceDepot* aDepot, const fs::path& aGameDi
 }
 
 // Reads the archive indexes
-FileSource ReadIndexes(Archives& aArchives)
+Scan::FileSource ReadIndexes(Archives& aArchives)
 {
     for (auto& mod : aArchives.mods)
     {
@@ -190,7 +182,7 @@ FileSource ReadIndexes(Archives& aArchives)
         else
             LOG_WARN("cannot read %s: %s", mod.relative.c_str(), error.c_str());
     }
-    FileSource vanilla;
+    Scan::FileSource vanilla([](const std::string& aError) { LOG_ERROR("read %s", aError.c_str()); });
     for (const auto& path : aArchives.vanilla)
     {
         std::vector<uint64_t> hashes;
@@ -201,37 +193,6 @@ FileSource ReadIndexes(Archives& aArchives)
             LOG_WARN("cannot read %s: %s", path.c_str(), error.c_str());
     }
     return vanilla;
-}
-
-// Decompresses a file's CR2W data and buffers
-bool Decompress(const Archive::File& aFile, std::vector<uint8_t>& aMain, std::vector<std::vector<uint8_t>>& aBuffers)
-{
-    aBuffers.clear();
-    std::string error;
-    for (size_t i = 0; i < aFile.segments.size(); ++i)
-    {
-        std::vector<uint8_t> data;
-        if (!Oodle::DecompressSegment(aFile.segments[i].data, aFile.segments[i].size, data, error))
-            return false;
-        if (i == 0)
-            aMain = std::move(data);
-        else
-            aBuffers.push_back(std::move(data));
-    }
-    return !aFile.segments.empty();
-}
-
-bool ReadModFile(const ModArchive& aMod, uint64_t aHash, Archive::File& aOut)
-{
-    if (!aMod.hashes.contains(aHash))
-        return false;
-    const std::unordered_set<uint64_t> only{aHash};
-    std::vector<Archive::File> files;
-    std::string error;
-    if (!Archive::Read(aMod.path, files, error, &only) || files.empty())
-        return false;
-    aOut = std::move(files[0]);
-    return true;
 }
 
 // Renames a temporary file to its final name. Logs an error if it fails
@@ -273,9 +234,10 @@ bool ReadText(const fs::path& aPath, std::string& aOut)
     return !in.bad();
 }
 
-// Removes our pool files from IRF's folder (and leftovers of interrupted writes).
-// Returns each removed pool's "enabled" by file name (IRF's CET screen writes false when the user turns a pool off)
-std::map<std::string, bool> RemoveOurPools(const fs::path& aPoolDir)
+// Our pool files in IRF's folder (and leftovers of interrupted writes). Sets each mod pool's "enabled" in aEnabled by
+// pool name (IRF's CET screen writes false when the user turns a pool off). KeepOn pools are always written enabled,
+// so theirs is not kept
+std::vector<fs::path> FindOurPools(const fs::path& aPoolDir, std::map<std::string, bool>& aEnabled)
 {
     std::error_code ec;
     std::vector<fs::path> ours;
@@ -284,19 +246,25 @@ std::map<std::string, bool> RemoveOurPools(const fs::path& aPoolDir)
         if (entry.path().filename().string().rfind(PoolPrefix, 0) == 0)
             ours.push_back(entry.path());
     }
-    std::map<std::string, bool> enabled;
     for (const auto& path : ours)
     {
+        const auto name = path.stem().string();
         std::string text;
-        if (path.extension() == ".json" && ReadText(path, text))
+        if (path.extension() == ".json" && name.rfind(KeepOnPrefix, 0) != 0 && ReadText(path, text))
         {
             const auto pool = nlohmann::json::parse(text, nullptr, false);
             if (pool.is_object() && pool.contains("enabled") && pool["enabled"].is_boolean())
-                enabled[path.filename().string()] = pool["enabled"].get<bool>();
+                aEnabled[name] = pool["enabled"].get<bool>();
         }
-        fs::remove(path, ec);
     }
-    return enabled;
+    return ours;
+}
+
+void RemoveFiles(const std::vector<fs::path>& aPaths)
+{
+    std::error_code ec;
+    for (const auto& path : aPaths)
+        fs::remove(path, ec);
 }
 
 // Letters, digits, - and _ only (used in file names)
@@ -314,40 +282,86 @@ std::string PoolName(const std::string& aArchiveRelative, const std::string& aCa
            FileSafe(fs::path(aArchiveRelative).stem().string()) + "-" + FileSafe(aCategory);
 }
 
-// Writes one pool per mod archive and category, with the mod's weight and the "enabled" of the previous file.
-// Records the written files in g_poolFiles
-unsigned WritePools(const fs::path& aPoolDir,
-                    const std::map<std::pair<std::string, std::string>, std::vector<std::string>>& aPools,
-                    const Settings::Parsed& aSettings, const std::map<std::string, bool>& aEnabled)
+std::string KeepOnName(const std::string& aCategory)
+{
+    return std::string(KeepOnPrefix) + FileSafe(aCategory);
+}
+
+// The pool files in IRF's folder (ours too with aIncludeOurs): name, category and enabled
+std::vector<Pools::IrfPool> ReadIrfPools(const fs::path& aPoolDir, bool aIncludeOurs = false)
+{
+    std::vector<Pools::IrfPool> pools;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(aPoolDir, ec))
+    {
+        const auto fileName = entry.path().filename().string();
+        if ((!aIncludeOurs && fileName.rfind(PoolPrefix, 0) == 0) || Lower(entry.path().extension().string()) != ".json")
+            continue;
+        std::string text;
+        if (!ReadText(entry.path(), text))
+            continue;
+        const auto pool = nlohmann::json::parse(text, nullptr, false);
+        if (!pool.is_object() || !pool.contains("name") || !pool["name"].is_string() || !pool.contains("category") ||
+            !pool["category"].is_string())
+            continue;
+        const bool enabled = pool.contains("enabled") && pool["enabled"].is_boolean() && pool["enabled"].get<bool>();
+        pools.push_back({pool["name"].get<std::string>(), pool["category"].get<std::string>(), enabled});
+    }
+    return pools;
+}
+
+bool WritePool(const fs::path& aFile, const std::string& aName, const std::string& aCategory, bool aEnabled,
+               const std::vector<Pools::Variant>& aVariants, double aWeight)
+{
+    nlohmann::json pool;
+    pool["name"] = aName;
+    pool["enabled"] = aEnabled;
+    pool["category"] = aCategory;
+    pool["variants"] = nlohmann::json::array();
+    for (const auto& variant : aVariants)
+    {
+        pool["variants"].push_back({{"resourcePath", variant.path},
+                                    {"appearance", variant.appearance.empty() ? "default" : variant.appearance},
+                                    {"weight", aWeight}});
+    }
+    return WriteText(aFile, pool.dump(2));
+}
+
+// Writes one pool per mod archive and category, with the mod's weight and the "enabled" of the previous file, and the
+// KeepOn pools (always enabled, weight 1). Adds the mods' pool files to aPoolFiles
+unsigned WritePools(const fs::path& aPoolDir, const Pools::Plan& aPlan, const Settings::Parsed& aSettings,
+                    const std::function<bool(const Pools::Key&)>& aEnabled,
+                    std::map<std::string, std::vector<fs::path>>& aPoolFiles)
 {
     unsigned written = 0;
-    for (const auto& [key, paths] : aPools)
+    for (const auto& [key, variants] : aPlan.modPools)
     {
         const auto& [archiveRelative, category] = key;
         const auto name = PoolName(archiveRelative, category);
-        const auto fileName = name + ".json";
-        const auto enabled = aEnabled.find(fileName);
-        const auto weight = Settings::Get(aSettings, archiveRelative).weight;
-        nlohmann::json pool;
-        pool["name"] = name;
-        pool["enabled"] = enabled == aEnabled.end() || enabled->second;
-        pool["category"] = category;
-        pool["variants"] = nlohmann::json::array();
-        for (const auto& path : paths)
-            pool["variants"].push_back({{"resourcePath", path}, {"appearance", "default"}, {"weight", weight}});
-        if (WriteText(aPoolDir / fileName, pool.dump(2)))
+        const auto file = aPoolDir / (name + ".json");
+        if (WritePool(file, name, category, aEnabled(key), variants, Settings::Get(aSettings, archiveRelative).weight))
         {
-            g_poolFiles[archiveRelative].push_back(aPoolDir / fileName);
+            aPoolFiles[archiveRelative].push_back(file);
+            ++written;
+        }
+    }
+    for (const auto& [category, variants] : aPlan.keepOnPools)
+    {
+        const auto name = KeepOnName(category);
+        if (WritePool(aPoolDir / (name + ".json"), name, category, true, variants, 1.0))
+        {
+            LOG_INFO("%s: no enabled pool, so its vanilla rows are written to %s", category.c_str(), name.c_str());
             ++written;
         }
     }
     return written;
 }
 
-std::vector<std::string> PoolNames(const std::string& aArchiveRelative)
+std::vector<std::string> PoolNames(const std::map<std::string, std::vector<fs::path>>& aPoolFiles,
+                                   const std::string& aArchiveRelative)
 {
     std::vector<std::string> names;
-    if (const auto it = g_poolFiles.find(aArchiveRelative); it != g_poolFiles.end())
+    if (const auto it = aPoolFiles.find(aArchiveRelative); it != aPoolFiles.end())
     {
         for (const auto& path : it->second)
             names.push_back(path.stem().string());
@@ -371,11 +385,6 @@ uint32_t LoadGenerated(RED4ext::ResourceDepot* aDepot, int32_t aFirstModGroup, c
     return static_cast<uint32_t>(loaded.size());
 }
 
-fs::path CetDir(const fs::path& aGameDir)
-{
-    return aGameDir / L"bin" / L"x64" / L"plugins" / L"cyber_engine_tweaks" / L"mods" / L"PropCoexist";
-}
-
 // settings.tsv in our CET mod's folder (the defaults if there is none)
 Settings::Parsed ReadSettings(const fs::path& aCetDir)
 {
@@ -388,7 +397,7 @@ Settings::Parsed ReadSettings(const fs::path& aCetDir)
     return settings;
 }
 
-void WriteState(const fs::path& aCetDir, const std::vector<Settings::StateRow>& aRows)
+void WriteState(const fs::path& aCetDir, const std::vector<Settings::StateRow>& aRows, bool aVanilla)
 {
     std::error_code ec;
     if (!fs::is_directory(aCetDir, ec))
@@ -397,7 +406,7 @@ void WriteState(const fs::path& aCetDir, const std::vector<Settings::StateRow>& 
                  aCetDir.string().c_str());
         return;
     }
-    WriteText(aCetDir / StateName, Settings::FormatState(aRows));
+    WriteText(aCetDir / StateName, Settings::FormatState(aRows, aVanilla));
 }
 
 // What this start did, for the report
@@ -405,6 +414,7 @@ struct Outcome
 {
     std::string result = "nothing was done";
     std::string categories = "not read";
+    bool vanilla = false; // the vanilla switch in settings.tsv
     unsigned modArchives = 0;
     std::vector<std::string> converted;
     std::vector<std::string> turnedOff;
@@ -422,8 +432,7 @@ void Process(RED4ext::ResourceDepot* aDepot, const fs::path& aGameDir, const Set
 {
     const auto started = GetTickCount64();
     const auto cacheDir = aGameDir / L"r6" / L"cache" / L"PropCoexist";
-    const auto irfData = aGameDir / L"bin" / L"x64" / L"plugins" / L"cyber_engine_tweaks" / L"mods" /
-                         L"InfiniteRandomizerFramework" / L"data";
+    const auto irfData = IrfDir(aGameDir) / L"data";
     const auto categoryDir = irfData / L"categories";
     const auto poolDir = irfData / L"variantPools";
 
@@ -437,9 +446,16 @@ void Process(RED4ext::ResourceDepot* aDepot, const fs::path& aGameDir, const Set
         aOutcome.result = "IRF's data folders were not found";
         return;
     }
-    const auto previousEnabled = RemoveOurPools(poolDir);
+    // The "enabled" of our pools at the last starts: from pools.tsv (written at the last normal exit), then from the
+    // files still in IRF's folder (left by a crash or a forced exit), which are newer
+    std::map<std::string, bool> previousEnabled;
+    if (std::string text; ReadText(CetDir(aGameDir) / PoolsName, text))
+        previousEnabled = Settings::ParsePools(text);
+    RemoveFiles(FindOurPools(poolDir, previousEnabled));
+    g_runtime.poolDir = poolDir;
+    g_runtime.previousEnabled = previousEnabled;
 
-    // Targets from IRF's categories
+    // Targets from IRF's categories: meshes (posters, magazines) and entity rows (vending machines)
     const auto targets = Targets::ReadCategories(categoryDir);
     for (const auto& line : targets.skipped)
         LOG_INFO("category not handled: %s", line.c_str());
@@ -448,9 +464,12 @@ void Process(RED4ext::ResourceDepot* aDepot, const fs::path& aGameDir, const Set
     std::set<std::string> handled;
     for (const auto& target : targets.targets)
         handled.insert(target.category);
-    aOutcome.categories = std::to_string(handled.size()) + " handled (" + TargetCount(targets.targets.size()) + "), " +
+    for (const auto& row : targets.entityRows)
+        handled.insert(row.category);
+    aOutcome.categories = std::to_string(handled.size()) + " handled (" + TargetCount(targets.targets.size()) + ", " +
+                          std::to_string(targets.entityRows.size()) + " entity row(s)), " +
                           std::to_string(targets.skipped.size()) + " not handled";
-    if (targets.targets.empty())
+    if (targets.targets.empty() && targets.entityRows.empty())
     {
         LOG_INFO("no categories to handle");
         aOutcome.result = "no IRF categories to handle";
@@ -464,117 +483,123 @@ void Process(RED4ext::ResourceDepot* aDepot, const fs::path& aGameDir, const Set
     for (const auto& mod : archives.mods)
         allModHashes.insert(mod.hashes.begin(), mod.hashes.end());
 
-    // Chains from the targets to their textures, in the vanilla files
-    const Chain::Exists vanillaExists = [&](uint64_t aHash) { return vanilla.Contains(aHash); };
-    const Chain::Reader readVanillaCr2w = [&](uint64_t aHash, std::vector<uint8_t>& aMain,
-                                              std::vector<std::vector<uint8_t>>& aBuffers) {
-        Archive::File file;
-        return vanilla.ReadOne(aHash, file) && Decompress(file, aMain, aBuffers);
-    };
-    std::vector<std::string> roots;
-    for (const auto& target : targets.targets)
-        roots.push_back(target.path);
-    const auto graph = Chain::Follow(roots, readVanillaCr2w, vanillaExists);
+    // Chains from the targets to their textures, and what each entity row shows, in the vanilla files
+    const auto followed = Scan::Follow(targets, vanilla);
+    const auto& graph = followed.graph;
+    const auto& looks = followed.looks;
     for (const auto& line : graph.errors)
         LOG_WARN("chain: %s", line.c_str());
-    LOG_INFO("%u target(s) in IRF's categories, %u file(s) in their chains, %u mod archive(s)",
-             static_cast<unsigned>(targets.targets.size()), static_cast<unsigned>(graph.references.size()),
-             static_cast<unsigned>(archives.mods.size()));
+    std::vector<std::string> rowCategories;
+    std::map<std::string, std::vector<Pools::Variant>> entityCategories; // the vanilla rows of each category
+    for (const auto& row : targets.entityRows)
+    {
+        rowCategories.push_back(row.category);
+        entityCategories[row.category].push_back({row.path, row.appearance});
+    }
+    for (const auto& look : looks)
+    {
+        if (!look.error.empty())
+            LOG_WARN("entity row %s %s: %s", look.ent.c_str(), look.name.c_str(), look.error.c_str());
+    }
+    LOG_INFO("%u target(s) and %u entity row(s) in IRF's categories, %u file(s) in the targets' chains, "
+             "%u mod archive(s)",
+             static_cast<unsigned>(targets.targets.size()), static_cast<unsigned>(looks.size()),
+             static_cast<unsigned>(graph.references.size()), static_cast<unsigned>(archives.mods.size()));
 
-    std::unordered_map<std::string, bool> pictureCache;
-    const Detect::IsPicture isPicture = [&](const std::string& aPath) {
-        if (const auto it = pictureCache.find(aPath); it != pictureCache.end())
-            return it->second;
-        std::vector<uint8_t> main;
-        std::vector<std::vector<uint8_t>> buffers;
-        const bool picture = readVanillaCr2w(Naming::PathHash(aPath), main, buffers) && Detect::HasGamma(main);
-        return pictureCache[aPath] = picture;
-    };
     const Convert::FileReader readVanilla = [&](uint64_t aHash, Archive::File& aOut) {
         return vanilla.ReadOne(aHash, aOut);
     };
 
-    std::vector<Archive::File> files;
-    std::unordered_set<uint64_t> written; // hashes already in files
-    std::unordered_set<uint64_t> restore;
-    std::map<std::pair<std::string, std::string>, std::vector<std::string>> pools; // (archive, category) -> paths
-    std::vector<std::pair<std::string, unsigned>> convertedMods;                     // (archive, targets)
-    unsigned convertedTargets = 0;
+    // Pass 1: what each mod changes (in load order)
+    Scan::Detector detector(targets, followed, vanilla, allModHashes);
+    std::vector<Convert::ModChanges> changes;
+    std::vector<const Scan::Mod*> changedMods; // the mod archive of each entry in changes
     for (const auto& mod : archives.mods)
     {
-        const Detect::AddsFiles addsFiles = [&](const std::string& aPath) {
-            Archive::File file;
-            std::vector<uint8_t> main;
-            std::vector<std::vector<uint8_t>> buffers;
-            std::vector<std::string> references;
-            std::string error;
-            const Chain::Exists anyFile = [&](uint64_t aHash) {
-                return vanilla.Contains(aHash) || allModHashes.contains(aHash);
-            };
-            if (!ReadModFile(mod, Naming::PathHash(aPath), file) || !Decompress(file, main, buffers) ||
-                !Chain::References(main, buffers, anyFile, references, error))
-            {
-                return false;
-            }
-            return std::any_of(references.begin(), references.end(), [&](const std::string& aReference) {
-                const auto hash = Naming::PathHash(aReference);
-                return !vanilla.Contains(hash) && allModHashes.contains(hash);
-            });
-        };
-        const auto hits = Detect::Find(targets.targets, graph, mod.hashes, isPicture, addsFiles);
-        if (hits.empty())
-            continue;
-
-        unsigned skipped = 0;
-        for (const auto& hit : hits)
-            skipped += hit.convert ? 0 : 1;
+        auto found = detector.Find(mod);
+        unsigned skipped = 0, converting = 0;
+        for (const auto& hit : found.hits)
+            ++(hit.convert ? converting : skipped);
+        for (const auto& hit : found.rowHits)
+            ++(hit.convert ? converting : skipped);
         if (skipped > 0)
         {
             LOG_INFO("%s: %u target(s) not converted (replaces no picture)", mod.relative.c_str(), skipped);
             aOutcome.noPicture.push_back(mod.relative + ": " + TargetCount(skipped));
         }
-        if (skipped == hits.size())
+        if (converting == 0)
             continue;
         const auto setting = Settings::Get(aSettings, mod.relative);
-        aRows.push_back({mod.relative, static_cast<unsigned>(hits.size()) - skipped, setting.convert, {}});
+        aRows.push_back({mod.relative, converting, setting.convert, {}});
         if (!setting.convert)
         {
-            LOG_INFO("%s: %u target(s) not converted (turned off in the settings)", mod.relative.c_str(),
-                     aRows.back().targets);
-            aOutcome.turnedOff.push_back(mod.relative + ": " + TargetCount(aRows.back().targets));
-            continue;
+            LOG_INFO("%s: %u target(s) not converted (turned off in the settings)", mod.relative.c_str(), converting);
+            aOutcome.turnedOff.push_back(mod.relative + ": " + TargetCount(converting));
         }
-
-        const Convert::FileReader readMod = [&](uint64_t aHash, Archive::File& aOut) {
-            return ReadModFile(mod, aHash, aOut);
-        };
-        auto result = Convert::Build(hits, graph, mod.relative, readMod, readVanilla);
-        for (const auto& line : result.errors)
-            LOG_ERROR("%s: %s", mod.relative.c_str(), line.c_str());
-        for (auto& file : result.copies)
-        {
-            if (written.insert(file.hash).second)
-                files.push_back(std::move(file));
-        }
-        restore.insert(result.restore.begin(), result.restore.end());
-        for (const auto& candidate : result.candidates)
-            pools[{mod.relative, candidate.category}].push_back(candidate.path);
-        convertedTargets += static_cast<unsigned>(result.candidates.size());
-        convertedMods.emplace_back(mod.relative, static_cast<unsigned>(result.candidates.size()));
-        LOG_INFO("%s: converted %u target(s), %u file(s) copied, weight %g", mod.relative.c_str(),
-                 static_cast<unsigned>(result.candidates.size()), static_cast<unsigned>(result.copied.size()),
-                 setting.weight);
-        for (const auto& [original, newPath] : result.copied)
-            LOG_INFO("  %s -> %s", original.c_str(), newPath.c_str());
+        // Mods turned off stay here: they still take the original places in the game
+        changes.push_back({mod.relative, setting.convert, std::move(found.hits), std::move(found.rowHits)});
+        changedMods.push_back(&mod);
     }
-    if (convertedTargets == 0)
+
+    // Without PropCoexist's vanilla switch, the first mod in load order that changes a target keeps its original
+    // place: it is not converted, and the files it replaces are not restored to vanilla
+    auto owners = Convert::TakeOwners(changes, looks, rowCategories, aSettings.vanilla);
+    if (!aSettings.vanilla)
+        LOG_INFO("vanilla versions off: %u target(s) kept in the original place by the mod that wins the load order",
+                 owners.keptTargets);
+
+    // Pass 2: convert
+    std::vector<Archive::File> files;
+    std::unordered_set<uint64_t> written; // hashes already in files
+    std::unordered_set<uint64_t> restore;
+    std::map<Pools::Key, std::vector<Pools::Variant>> copies; // candidates of the copies
+    std::vector<std::pair<std::string, unsigned>> convertedMods; // (archive, targets)
+    unsigned convertedTargets = 0;
+    for (size_t i = 0; i < changes.size(); ++i)
+    {
+        const auto& change = changes[i];
+        if (!change.convert)
+            continue;
+        const auto& mod = *changedMods[i];
+        const Convert::FileReader readMod = [&](uint64_t aHash, Archive::File& aOut) {
+            return Scan::ReadModFile(mod, aHash, aOut);
+        };
+        unsigned converted = 0, copied = 0;
+        std::vector<Convert::Result> results;
+        results.push_back(Convert::Build(change.hits, graph, mod.relative, readMod, readVanilla));
+        results.push_back(Convert::BuildRows(looks, rowCategories, change.rowHits, mod.relative, readMod, readVanilla));
+        for (auto& result : results)
+        {
+            for (const auto& line : result.errors)
+                LOG_ERROR("%s: %s", mod.relative.c_str(), line.c_str());
+            for (auto& file : result.copies)
+            {
+                if (written.insert(file.hash).second)
+                    files.push_back(std::move(file));
+            }
+            restore.insert(result.restore.begin(), result.restore.end());
+            for (const auto& candidate : result.candidates)
+                copies[{mod.relative, candidate.category}].push_back({candidate.path, candidate.appearance});
+            converted += static_cast<unsigned>(result.candidates.size());
+            copied += static_cast<unsigned>(result.copied.size());
+            for (const auto& [original, newPath] : result.copied)
+                LOG_INFO("  %s -> %s", original.c_str(), newPath.c_str());
+        }
+        convertedTargets += converted;
+        convertedMods.emplace_back(mod.relative, converted);
+        LOG_INFO("%s: converted %u target(s), %u file(s) copied, weight %g", mod.relative.c_str(), converted, copied,
+                 Settings::Get(aSettings, mod.relative).weight);
+    }
+    if (convertedTargets == 0 && owners.keptTargets == 0)
     {
         LOG_INFO("nothing to convert (%llu ms)", static_cast<unsigned long long>(GetTickCount64() - started));
         aOutcome.result = "nothing to convert";
         return;
     }
 
-    // The vanilla versions at the original paths
+    // The vanilla versions at the original paths (not for the files of the mods that keep the original places)
+    for (auto hash : owners.keep)
+        restore.erase(hash);
     for (auto hash : restore)
     {
         Archive::File file;
@@ -591,45 +616,77 @@ void Process(RED4ext::ResourceDepot* aDepot, const fs::path& aGameDir, const Set
         }
     }
 
-    const auto archivePath = cacheDir / ArchiveName;
-    auto temp = archivePath;
-    temp += L".tmp";
-    std::string error;
-    if (!Archive::Write(temp, files, error))
+    bool archiveWritten = false;
+    if (!files.empty())
     {
-        LOG_ERROR("write %s: %s", archivePath.string().c_str(), error.c_str());
-        aOutcome.result = "the generated archive could not be written";
-        return;
+        const auto archivePath = cacheDir / ArchiveName;
+        auto temp = archivePath;
+        temp += L".tmp";
+        std::string error;
+        if (!Archive::Write(temp, files, error))
+        {
+            LOG_ERROR("write %s: %s", archivePath.string().c_str(), error.c_str());
+            aOutcome.result = "the generated archive could not be written";
+            return;
+        }
+        if (!Commit(temp, archivePath))
+        {
+            aOutcome.result = "the generated archive could not be written";
+            return;
+        }
+        archiveWritten = true;
     }
-    if (!Commit(temp, archivePath))
-    {
-        aOutcome.result = "the generated archive could not be written";
-        return;
-    }
-    const auto poolsWritten = WritePools(poolDir, pools, aSettings, previousEnabled);
+
+    // Pools: the copies, the kept targets where IRF's vanilla pool is off, and KeepOn pools for entity categories
+    // that would have no enabled pool
+    const std::function<bool(const Pools::Key&)> enabledOf = [&](const Pools::Key& aKey) {
+        const auto it = previousEnabled.find(PoolName(aKey.first, aKey.second));
+        return it == previousEnabled.end() || it->second;
+    };
+    std::map<std::string, unsigned> keptOf; // the targets each mod keeps in the original place, for the report
+    for (const auto& [key, variants] : owners.kept)
+        keptOf[key.first] += static_cast<unsigned>(variants.size());
+    Pools::Input input;
+    input.copies = std::move(copies);
+    input.kept = std::move(owners.kept);
+    input.irfPools = ReadIrfPools(poolDir);
+    input.entityCategories = entityCategories;
+    input.entityChanges = owners.entityChanges;
+    input.enabled = enabledOf;
+    const auto plan = Pools::Make(input);
+    std::map<std::string, std::vector<fs::path>> poolFiles;
+    const auto poolsWritten = WritePools(poolDir, plan, aSettings, enabledOf, poolFiles);
     for (auto& row : aRows)
-        row.pools = PoolNames(row.archive);
+        row.pools = PoolNames(poolFiles, row.archive);
+    g_runtime.poolFiles = std::move(poolFiles);
+    g_runtime.entityCategories = std::move(entityCategories);
+    g_runtime.entityChanges = owners.entityChanges;
     for (const auto& [archive, count] : convertedMods)
     {
         // Pools the user turned off in IRF's screen (kept from the previous files)
         std::string off;
-        for (const auto& [key, paths] : pools)
+        for (const auto& [key, variants] : plan.modPools)
         {
-            const auto enabled = previousEnabled.find(PoolName(key.first, key.second) + ".json");
-            if (key.first == archive && enabled != previousEnabled.end() && !enabled->second)
+            if (key.first == archive && !enabledOf(key))
                 off += (off.empty() ? "" : ", ") + key.second;
         }
         char weight[32];
         std::snprintf(weight, sizeof(weight), "%g", Settings::Get(aSettings, archive).weight);
-        aOutcome.converted.push_back(archive + ": " + TargetCount(count) + ", weight " + weight +
-                                     (off.empty() ? "" : ", turned off in IRF: " + off));
+        const auto kept = keptOf[archive];
+        aOutcome.converted.push_back(archive + ": " + TargetCount(count) +
+                                     (kept > 0 ? ", " + std::to_string(kept) + " kept in the original place" : "") +
+                                     ", weight " + weight + (off.empty() ? "" : ", turned off in IRF: " + off));
     }
     aOutcome.result = "converted " + TargetCount(convertedTargets) + " from " + std::to_string(convertedMods.size()) +
-                      " mod(s)";
-    const auto loaded = LoadGenerated(aDepot, archives.firstModGroup, cacheDir);
-    LOG_INFO("converted %u target(s): %u file(s) in the archive (%u restored), %u pool(s) written, loaded=%u, %llu ms",
-             convertedTargets, static_cast<unsigned>(files.size()), static_cast<unsigned>(restore.size()), poolsWritten,
-             loaded, static_cast<unsigned long long>(GetTickCount64() - started));
+                      " mod(s)" +
+                      (owners.keptTargets > 0 ? ", kept " + std::to_string(owners.keptTargets) + " in the original place"
+                                              : "");
+    const auto loaded = archiveWritten ? LoadGenerated(aDepot, archives.firstModGroup, cacheDir) : 0;
+    LOG_INFO("converted %u target(s), kept %u: %u file(s) in the archive (%u restored), %u pool(s) written "
+             "(%u KeepOn), loaded=%u, %llu ms",
+             convertedTargets, owners.keptTargets, static_cast<unsigned>(files.size()),
+             static_cast<unsigned>(restore.size()), poolsWritten, static_cast<unsigned>(plan.keepOnPools.size()), loaded,
+             static_cast<unsigned long long>(GetTickCount64() - started));
 }
 
 // ---- Report -----------------------------------------------------------------------------------------------------
@@ -692,8 +749,7 @@ std::string IrfVersion(const fs::path& aGameDir)
     if (!GetModuleHandleW(L"InfiniteRandomizerFrameworkNative.dll"))
         return "not loaded";
     std::string text;
-    const auto init = aGameDir / L"bin" / L"x64" / L"plugins" / L"cyber_engine_tweaks" / L"mods" /
-                      L"InfiniteRandomizerFramework" / L"init.lua";
+    const auto init = IrfDir(aGameDir) / L"init.lua";
     std::smatch match;
     if (ReadText(init, text) && std::regex_search(text, match, std::regex(R"(version\s*=\s*"([^"]+)\")")))
         return match[1].str();
@@ -714,6 +770,7 @@ void WriteReport(const fs::path& aGameDir, const Outcome& aOutcome)
     start.irf = IrfVersion(aGameDir);
     start.modManager = ModManager();
     start.categories = aOutcome.categories;
+    start.vanilla = aOutcome.vanilla;
     start.modArchives = aOutcome.modArchives;
     start.result = aOutcome.result;
     start.converted = aOutcome.converted;
@@ -733,16 +790,58 @@ void OnInitializeArchives(RED4ext::ResourceDepot* aDepot)
     const auto cetDir = CetDir(gameDir);
     std::vector<Settings::StateRow> rows;
     Outcome outcome;
-    Process(aDepot, gameDir, ReadSettings(cetDir), rows, outcome);
-    WriteState(cetDir, rows);
+    const auto settings = ReadSettings(cetDir);
+    outcome.vanilla = settings.vanilla;
+    Process(aDepot, gameDir, settings, rows, outcome);
+    WriteState(cetDir, rows, settings.vanilla);
     WriteReport(gameDir, outcome);
 }
 } // namespace
 
+std::vector<std::pair<std::string, bool>> Coexist::UpdateKeepOnPools()
+{
+    std::vector<std::pair<std::string, bool>> written;
+    if (!g_runtime.entityChanges)
+        return written;
+    for (const auto& change :
+         Pools::KeepOnChanges(ReadIrfPools(g_runtime.poolDir, true), g_runtime.entityCategories, KeepOnName))
+    {
+        const auto name = KeepOnName(change.category);
+        if (!WritePool(g_runtime.poolDir / (name + ".json"), name, change.category, change.enabled,
+                       g_runtime.entityCategories[change.category], 1.0))
+            continue;
+        if (change.enabled)
+            LOG_INFO("%s: no enabled pool after a change in IRF's screen, so its vanilla rows are on in %s",
+                     change.category.c_str(), name.c_str());
+        else
+            LOG_INFO("%s: another pool is on again after a change in IRF's screen, so %s is off",
+                     change.category.c_str(), name.c_str());
+        written.emplace_back(name, change.enabled);
+    }
+    return written;
+}
+
+void Coexist::RemovePools()
+{
+    if (g_runtime.poolDir.empty())
+        return;
+    auto enabled = g_runtime.previousEnabled;
+    const auto files = FindOurPools(g_runtime.poolDir, enabled);
+    // Without pools.tsv, the files are the only record of the pools the user turned off: leave them for the next start
+    if (!WriteText(CetDir(GameDir()) / PoolsName, Settings::FormatPools(enabled)))
+    {
+        LOG_ERROR("our pools are left in IRF's folder, since pools.tsv could not be written");
+        return;
+    }
+    RemoveFiles(files);
+    LOG_INFO("exit: %u pool file(s) removed from IRF's folder, %u pool(s) remembered in pools.tsv",
+             static_cast<unsigned>(files.size()), static_cast<unsigned>(enabled.size()));
+}
+
 void Coexist::ApplyWeights()
 {
     const auto settings = ReadSettings(CetDir(GameDir()));
-    for (const auto& [archiveRelative, files] : g_poolFiles)
+    for (const auto& [archiveRelative, files] : g_runtime.poolFiles)
     {
         const auto weight = Settings::Get(settings, archiveRelative).weight;
         unsigned changed = 0;
@@ -785,6 +884,11 @@ bool Coexist::Attach(RED4ext::v1::PluginHandle aHandle, const RED4ext::v1::Sdk* 
     {
         LOG_ERROR("failed to hook ResourceDepot::InitializeArchives");
         g_initializeArchivesAddr = nullptr;
+        // The report is written on every start, also when nothing can be converted
+        Outcome outcome;
+        outcome.result = "failed to start, nothing was converted";
+        outcome.vanilla = ReadSettings(CetDir(GameDir())).vanilla;
+        WriteReport(GameDir(), outcome);
         return false;
     }
     return true;

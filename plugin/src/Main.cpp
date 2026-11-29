@@ -9,7 +9,8 @@
 
 namespace
 {
-// A class with static functions for our CET mod (called as PropCoexistNative.ApplyWeights() in Lua)
+// A class with static functions for our CET mod (called as PropCoexistNative.ApplyWeights() and
+// PropCoexistNative.UpdateKeepOnPools() in Lua)
 struct PropCoexistNative : RED4ext::IScriptable
 {
     RED4ext::CClass* GetNativeType();
@@ -21,6 +22,17 @@ void ApplyWeights(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, void*, in
 {
     aFrame->code++; // skip ParamEnd
     Coexist::ApplyWeights();
+}
+
+// Returns the pools written, separated by spaces: "+name" turned on, "-name" turned off (empty if none)
+void UpdateKeepOnPools(RED4ext::IScriptable*, RED4ext::CStackFrame* aFrame, RED4ext::CString* aOut, int64_t)
+{
+    aFrame->code++; // skip ParamEnd
+    std::string names;
+    for (const auto& [name, enabled] : Coexist::UpdateKeepOnPools())
+        names += (names.empty() ? "" : " ") + std::string(enabled ? "+" : "-") + name;
+    if (aOut)
+        *aOut = RED4ext::CString(names.c_str());
 }
 } // namespace
 
@@ -43,6 +55,11 @@ RED4EXT_C_EXPORT void RED4EXT_CALL PostRegisterTypes()
     auto applyWeights = RED4ext::CClassStaticFunction::Create(&g_nativeClass, "ApplyWeights", "ApplyWeights",
                                                               &ApplyWeights, {.isNative = true, .isStatic = true});
     g_nativeClass.RegisterFunction(applyWeights);
+    auto updateKeepOnPools =
+        RED4ext::CClassStaticFunction::Create(&g_nativeClass, "UpdateKeepOnPools", "UpdateKeepOnPools",
+                                              &UpdateKeepOnPools, {.isNative = true, .isStatic = true});
+    updateKeepOnPools->SetReturnType("String");
+    g_nativeClass.RegisterFunction(updateKeepOnPools);
 }
 
 // Entry point called by RED4ext on load and unload
@@ -67,6 +84,8 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
         break;
     }
     case RED4ext::v1::EMainReason::Unload:
+        // RED4ext unloads the plugins when the game exits normally
+        Coexist::RemovePools();
         Coexist::Detach();
         break;
     }

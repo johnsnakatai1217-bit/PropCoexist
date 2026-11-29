@@ -29,7 +29,8 @@ struct Start
     std::string cet;           // version or "not loaded"
     std::string irf;           // version or "not loaded"
     std::string modManager;    // "MO2", "Vortex" or "manual"
-    std::string categories;    // e.g. "4 handled (79 targets), 9 not handled"
+    std::string categories;    // e.g. "13 handled (79 target(s), 210 entity row(s)), 9 not handled"
+    bool vanilla = false;      // PropCoexist's vanilla switch used at this start
     unsigned modArchives = 0;
     std::string result;        // what this start did
     std::vector<std::string> converted;  // one line per converted mod

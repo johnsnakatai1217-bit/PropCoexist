@@ -47,6 +47,11 @@ Settings::Parsed Settings::Parse(std::string_view aText)
             parsed.maxWeight = number;
             continue;
         }
+        if (fields.size() == 2 && fields[0] == "vanilla" && (fields[1] == "0" || fields[1] == "1"))
+        {
+            parsed.vanilla = fields[1] == "1";
+            continue;
+        }
         if (fields.size() != 3 || !ReadNumber(fields[1], number) || (fields[0] != "0" && fields[0] != "1") ||
             fields[2].empty())
         {
@@ -67,9 +72,35 @@ Settings::Mod Settings::Get(const Parsed& aSettings, std::string_view aArchiveRe
     return it == aSettings.mods.end() ? Mod{} : it->second;
 }
 
-std::string Settings::FormatState(const std::vector<StateRow>& aRows)
+std::map<std::string, bool> Settings::ParsePools(std::string_view aText)
 {
-    std::string text = "# Written by PropCoexist on every start. archive<TAB>targets<TAB>convert used<TAB>pools\n";
+    std::map<std::string, bool> enabled;
+    for (auto line : Split(aText, '\n'))
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (line.empty() || line.front() == '#')
+            continue;
+        const auto fields = Split(line, '\t');
+        if (fields.size() == 2 && !fields[0].empty() && (fields[1] == "0" || fields[1] == "1"))
+            enabled[std::string(fields[0])] = fields[1] == "1";
+    }
+    return enabled;
+}
+
+std::string Settings::FormatPools(const std::map<std::string, bool>& aEnabled)
+{
+    std::string text = "# Written by PropCoexist when the game exits: pool<TAB>enabled\n";
+    for (const auto& [name, enabled] : aEnabled)
+        text += name + "\t" + (enabled ? "1" : "0") + "\n";
+    return text;
+}
+
+std::string Settings::FormatState(const std::vector<StateRow>& aRows, bool aVanilla)
+{
+    std::string text = "# Written by PropCoexist on every start. vanilla used, then archive<TAB>targets<TAB>convert used"
+                       "<TAB>pools\n";
+    text += std::string("vanilla\t") + (aVanilla ? "1" : "0") + "\n";
     for (const auto& row : aRows)
     {
         text += row.archive + "\t" + std::to_string(row.targets) + "\t" + (row.convert ? "1" : "0") + "\t";

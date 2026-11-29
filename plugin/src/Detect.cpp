@@ -1,5 +1,6 @@
 #include "Detect.hpp"
 
+#include <set>
 #include <string_view>
 
 #include "Naming.hpp"
@@ -39,6 +40,43 @@ std::vector<Detect::Hit> Detect::Find(const std::vector<Targets::Target>& aTarge
         }
         if (!hit.convert)
             hit.reason = "replaces no picture (only how it is shown)";
+        hits.push_back(std::move(hit));
+    }
+    return hits;
+}
+
+std::vector<Detect::RowHit> Detect::FindRows(const std::vector<Looks::Row>& aRows,
+                                             const std::unordered_set<uint64_t>& aModHashes,
+                                             const IsPicture& aIsPicture)
+{
+    std::vector<RowHit> hits;
+    for (size_t i = 0; i < aRows.size(); ++i)
+    {
+        const auto& row = aRows[i];
+        if (!row.error.empty())
+            continue;
+        std::set<std::string> files{row.ent, row.app};
+        for (const auto& part : row.parts)
+            files.insert(part.mesh);
+        files.insert(row.textures.begin(), row.textures.end());
+
+        RowHit hit;
+        hit.row = i;
+        for (const auto& path : files) // sorted (std::set)
+        {
+            if (Util::Lower(path).rfind("engine\\", 0) != 0 && aModHashes.contains(Naming::PathHash(path)))
+                hit.replaced.push_back(path);
+        }
+        if (hit.replaced.empty())
+            continue;
+        for (const auto& path : hit.replaced)
+        {
+            if (Util::EndsWith(Util::Lower(path), ".xbm") && aIsPicture(path))
+                hit.pictures.push_back(path);
+        }
+        hit.convert = !hit.pictures.empty();
+        hit.reason = hit.convert ? "replaces the picture " + hit.pictures.front()
+                                 : "replaces no picture (only how it is shown)";
         hits.push_back(std::move(hit));
     }
     return hits;

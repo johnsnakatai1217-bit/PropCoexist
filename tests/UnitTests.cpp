@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -19,8 +20,12 @@
 #include "Chain.hpp"
 #include "Convert.hpp"
 #include "Cr2w.hpp"
+#include "Cr2wTree.hpp"
 #include "Detect.hpp"
+#include "Looks.hpp"
 #include "Naming.hpp"
+#include "Pools.hpp"
+#include "RedPackage.hpp"
 #include "Report.hpp"
 #include "Settings.hpp"
 #include "Targets.hpp"
@@ -314,6 +319,7 @@ void TestTargets()
     write("d.json", R"({"name":"Decals","entries":[{"resourcePath":"base\\d\\d.mi"}]})");
     write("e.json", "not json");
     write("f.txt", "ignored");
+    write("g.json", R"({"name":"Mixed","entries":[{"resourcePath":"base\\v\\v.ent","appearance":"x"},{"resourcePath":"base\\v\\w.ent"}]})");
 
     const auto result = Targets::ReadCategories(dir);
     CHECK(result.targets.size() == 2);
@@ -322,7 +328,14 @@ void TestTargets()
         CHECK(result.targets[0].category == "Posters" && result.targets[0].path == "base\\p\\a.mesh");
         CHECK(result.targets[1].path == "base\\p\\b.mesh");
     }
-    CHECK(result.skipped.size() == 3); // appearance (2) and not .mesh (1)
+    // .ent paths with an appearance on every entry are entity rows
+    CHECK(result.entityRows.size() == 1);
+    if (result.entityRows.size() == 1)
+    {
+        CHECK(result.entityRows[0].category == "Vending" && result.entityRows[0].path == "base\\v\\v.ent" &&
+              result.entityRows[0].appearance == "x");
+    }
+    CHECK(result.skipped.size() == 3); // .mesh with appearance, not .mesh, and an .ent entry without appearance
     CHECK(result.errors.size() == 1);  // e.json
 
     fs::remove_all(dir, ec);
@@ -416,6 +429,411 @@ void TestChain()
     CHECK(Detect::Find(targets, graph, {Naming::PathHash("base\\other.xbm")}, isPicture, addsFiles).empty());
 }
 
+// ---- Cr2wTree, RedPackage and Looks ----------------------------------------------------------------------------
+
+// Builds a CR2W file with names, imports and exports whose data is written with the helpers below
+class Cr2wBuilder
+{
+public:
+    Cr2wBuilder()
+    {
+        Name(""); // index 0 is the empty name
+    }
+
+    uint16_t Name(const std::string& aName)
+    {
+        for (size_t i = 0; i < m_names.size(); ++i)
+            if (m_names[i] == aName)
+                return static_cast<uint16_t>(i);
+        m_names.push_back(aName);
+        return static_cast<uint16_t>(m_names.size() - 1);
+    }
+
+    uint16_t Import(const std::string& aPath) // 1-based, as references store it
+    {
+        m_imports.push_back(aPath);
+        return static_cast<uint16_t>(m_imports.size());
+    }
+
+    // Values
+    std::vector<uint8_t> U16(uint16_t aValue) { return Raw(&aValue, 2); }
+    std::vector<uint8_t> U32(uint32_t aValue) { return Raw(&aValue, 4); }
+    std::vector<uint8_t> CName(const std::string& aName) { return U16(Name(aName)); }
+    std::vector<uint8_t> Handle(int32_t aExport) { return U32(static_cast<uint32_t>(aExport + 1)); }
+    std::vector<uint8_t> Array(const std::vector<std::vector<uint8_t>>& aItems)
+    {
+        auto out = U32(static_cast<uint32_t>(aItems.size()));
+        for (const auto& item : aItems)
+            out.insert(out.end(), item.begin(), item.end());
+        return out;
+    }
+    using Fields = std::vector<std::tuple<std::string, std::string, std::vector<uint8_t>>>; // name, type, value
+    std::vector<uint8_t> Object(const Fields& aFields)
+    {
+        std::vector<uint8_t> out{0};
+        for (const auto& [name, type, value] : aFields)
+        {
+            Append(out, U16(Name(name)));
+            Append(out, U16(Name(type)));
+            Append(out, U32(static_cast<uint32_t>(value.size() + 4)));
+            Append(out, value);
+        }
+        Append(out, U16(0));
+        return out;
+    }
+
+    void Export(const std::string& aClass, const std::vector<uint8_t>& aData)
+    {
+        m_exports.emplace_back(Name(aClass), aData);
+    }
+
+    std::vector<uint8_t> Build()
+    {
+        std::string strings(1, '\0');
+        std::vector<uint32_t> nameOffsets, importOffsets;
+        auto add = [&](const std::string& aText) {
+            if (aText.empty())
+                return uint32_t{0};
+            const auto offset = static_cast<uint32_t>(strings.size());
+            strings += aText;
+            strings += '\0';
+            return offset;
+        };
+        for (const auto& name : m_names)
+            nameOffsets.push_back(add(name));
+        for (const auto& path : m_imports)
+            importOffsets.push_back(add(path));
+
+        std::vector<uint8_t> main(40 + 10 * 12, 0);
+        Set<uint32_t>(main, 0, 0x57325243);
+        Set<uint32_t>(main, 4, 195);
+        auto table = [&](size_t aIndex, uint32_t aCount) {
+            Set<uint32_t>(main, 40 + aIndex * 12, static_cast<uint32_t>(main.size()));
+            Set<uint32_t>(main, 40 + aIndex * 12 + 4, aCount);
+        };
+        table(0, static_cast<uint32_t>(strings.size()));
+        main.insert(main.end(), strings.begin(), strings.end());
+        table(1, static_cast<uint32_t>(m_names.size()));
+        for (auto offset : nameOffsets)
+            Append(main, U32(offset)), Append(main, U32(0));
+        table(2, static_cast<uint32_t>(m_imports.size()));
+        for (auto offset : importOffsets)
+            Append(main, U32(offset)), Append(main, U32(0));
+        table(4, static_cast<uint32_t>(m_exports.size()));
+        const size_t exportTable = main.size();
+        main.resize(main.size() + m_exports.size() * 24, 0);
+        for (size_t i = 0; i < m_exports.size(); ++i)
+        {
+            const auto& [className, data] = m_exports[i];
+            Set<uint16_t>(main, exportTable + i * 24, className);
+            Set<uint32_t>(main, exportTable + i * 24 + 8, static_cast<uint32_t>(data.size()));
+            Set<uint32_t>(main, exportTable + i * 24 + 12, static_cast<uint32_t>(main.size()));
+            Append(main, data);
+        }
+        Set<uint32_t>(main, 24, static_cast<uint32_t>(main.size())); // objectsEnd
+        Set<uint32_t>(main, 28, static_cast<uint32_t>(main.size())); // buffersEnd (no buffers in the file)
+        return main;
+    }
+
+    static void Append(std::vector<uint8_t>& aTo, const std::vector<uint8_t>& aBytes)
+    {
+        aTo.insert(aTo.end(), aBytes.begin(), aBytes.end());
+    }
+
+private:
+    static std::vector<uint8_t> Raw(const void* aData, size_t aSize)
+    {
+        const auto* bytes = static_cast<const uint8_t*>(aData);
+        return {bytes, bytes + aSize};
+    }
+
+    std::vector<std::string> m_names;
+    std::vector<std::string> m_imports;
+    std::vector<std::pair<uint16_t, std::vector<uint8_t>>> m_exports;
+};
+
+// Builds a RedPackage (version 4, 7 sections, references as path hashes) with one chunk per entry.
+// Each chunk field is (name, type, value bytes)
+std::vector<uint8_t> MakeRedPackage(const std::vector<uint64_t>& aRefs, const std::vector<std::string>& aNames,
+                                    const std::vector<std::pair<uint16_t, std::vector<std::tuple<uint16_t, uint16_t,
+                                                                                                 std::vector<uint8_t>>>>>&
+                                        aChunks)
+{
+    std::vector<uint8_t> body; // everything after the header, offsets are relative to its start
+    auto put32 = [](std::vector<uint8_t>& aTo, uint32_t aValue) { aTo.resize(aTo.size() + 4), Set(aTo, aTo.size() - 4, aValue); };
+    const uint32_t refDesc = 0;
+    const uint32_t refData = static_cast<uint32_t>(aRefs.size() * 4);
+    for (size_t i = 0; i < aRefs.size(); ++i)
+        put32(body, static_cast<uint32_t>(refData + i * 8) | (8u << 23));
+    for (auto ref : aRefs)
+        body.resize(body.size() + 8), Set(body, body.size() - 8, ref);
+    const auto nameDesc = static_cast<uint32_t>(body.size());
+    const auto nameData = nameDesc + static_cast<uint32_t>(aNames.size() * 4);
+    uint32_t offset = nameData;
+    for (const auto& name : aNames)
+    {
+        put32(body, offset | (static_cast<uint32_t>(name.size()) << 24));
+        offset += static_cast<uint32_t>(name.size() + 1);
+    }
+    for (const auto& name : aNames)
+        body.insert(body.end(), name.begin(), name.end()), body.push_back(0);
+    const auto chunkDesc = static_cast<uint32_t>(body.size());
+    const auto chunkData = chunkDesc + static_cast<uint32_t>(aChunks.size() * 8);
+    std::vector<uint8_t> chunks;
+    for (const auto& [type, fields] : aChunks)
+    {
+        put32(body, type);
+        put32(body, chunkData + static_cast<uint32_t>(chunks.size()));
+        std::vector<uint8_t> chunk(2 + fields.size() * 8, 0);
+        Set<uint16_t>(chunk, 0, static_cast<uint16_t>(fields.size()));
+        for (size_t f = 0; f < fields.size(); ++f)
+        {
+            const auto& [name, fieldType, value] = fields[f];
+            Set<uint16_t>(chunk, 2 + f * 8, name);
+            Set<uint16_t>(chunk, 2 + f * 8 + 2, fieldType);
+            Set<uint32_t>(chunk, 2 + f * 8 + 4, static_cast<uint32_t>(chunk.size()));
+            chunk.insert(chunk.end(), value.begin(), value.end());
+        }
+        chunks.insert(chunks.end(), chunk.begin(), chunk.end());
+    }
+    body.insert(body.end(), chunks.begin(), chunks.end());
+
+    std::vector<uint8_t> out{4, 0, 7, 0}; // version, unknown, sections
+    put32(out, static_cast<uint32_t>(aChunks.size()));
+    for (auto value : {refDesc, refData, nameDesc, nameData, chunkDesc, chunkData})
+        put32(out, value);
+    out.insert(out.end(), {0xFF, 0xFF, 0, 0}); // root CRUID index -1, no CRUIDs
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+void TestCr2wTree()
+{
+    Cr2wBuilder b;
+    const auto texture = b.Import("base\\t\\a.xbm");
+    auto variant = b.U16(b.Name("rRef:ITexture"));
+    Cr2wBuilder::Append(variant, b.U32(6));
+    Cr2wBuilder::Append(variant, b.U16(texture));
+    b.Export("Thing", b.Object({
+        {"name", "CName", b.CName("hello")},
+        {"count", "Uint16", b.U16(7)},
+        {"flag", "Bool", {1}},
+        {"names", "array:CName", b.Array({b.CName("x"), b.CName("y")})},
+        {"child", "handle:Other", b.Handle(1)},
+        {"texture", "rRef:ITexture", b.U16(texture)},
+        {"noTexture", "raRef:ITexture", b.U16(0)},
+        {"data", "DataBuffer", b.U32(0x80000002u)},
+        {"deferred", "serializationDeferredDataBuffer", b.U16(1)},
+        {"inner", "SomeStruct", b.Object({{"value", "Uint32", b.U32(5)}})},
+        {"items", "array:SomeStruct", b.Array({b.Object({{"value", "Uint32", b.U32(6)}})})},
+        {"opaque", "SomeEnum", b.U16(3)}, // not a struct: skipped by its size
+        {"variant", "Variant", variant},
+    }));
+    b.Export("Other", b.Object({}));
+
+    Cr2wTree::File file;
+    std::string error;
+    CHECK(Cr2wTree::Read(b.Build(), file, error));
+    CHECK(file.exports.size() == 2 && file.imports.size() == 1);
+    if (file.exports.size() == 2)
+    {
+        using Kind = Cr2wTree::Value::Kind;
+        const auto& thing = file.exports[0];
+        CHECK(thing.type == "Thing" && file.exports[1].type == "Other");
+        const auto* name = thing.Field("name");
+        CHECK(name && name->kind == Kind::Name && name->text == "hello");
+        CHECK(thing.Field("count") && thing.Field("count")->number == 7);
+        CHECK(thing.Field("flag") && thing.Field("flag")->number == 1);
+        const auto* names = thing.Field("names");
+        CHECK(names && names->items.size() == 2 && names->items[1].text == "y");
+        CHECK(thing.Field("child") && thing.Field("child")->kind == Kind::Handle && thing.Field("child")->index == 1);
+        CHECK(thing.Field("texture") && thing.Field("texture")->text == "base\\t\\a.xbm");
+        CHECK(thing.Field("noTexture") && thing.Field("noTexture")->kind == Kind::Ref &&
+              thing.Field("noTexture")->text.empty());
+        CHECK(thing.Field("data") && thing.Field("data")->kind == Kind::Buffer && thing.Field("data")->index == 1);
+        CHECK(thing.Field("deferred") && thing.Field("deferred")->index == 0);
+        const auto* inner = thing.Field("inner");
+        CHECK(inner && inner->kind == Kind::Object && inner->Field("value") && inner->Field("value")->number == 5);
+        const auto* items = thing.Field("items");
+        CHECK(items && items->items.size() == 1 && items->items[0].Field("value") &&
+              items->items[0].Field("value")->number == 6);
+        CHECK(thing.Field("opaque") && thing.Field("opaque")->kind == Kind::Skipped);
+        CHECK(thing.Field("variant") && thing.Field("variant")->text == "base\\t\\a.xbm");
+        CHECK(!thing.Field("missing"));
+    }
+
+    // An object must start with a zero byte
+    Cr2wBuilder bad;
+    bad.Export("Thing", {1, 0, 0});
+    CHECK(!Cr2wTree::Read(bad.Build(), file, error) && !error.empty());
+    CHECK(!Cr2wTree::Read(Bytes("not a CR2W file at all, but long enough to have a header and tables........"
+                                "......................................................................"
+                                "..................................................."),
+                          file, error));
+
+    // FileSize reads buffersEnd
+    const auto built = b.Build();
+    CHECK(Cr2wTree::FileSize(built, 0) == built.size());
+    CHECK(Cr2wTree::FileSize(built, 1) == 0);
+}
+
+void TestRedPackage()
+{
+    // names: 0 "", 1 entMeshComponent, 2 name, 3 CName, 4 mesh, 5 raRef:CMesh, 6 body, 7 count, 8 Uint32
+    const std::vector<std::string> names{"", "entMeshComponent", "name", "CName", "mesh", "raRef:CMesh", "body",
+                                         "count", "Uint32"};
+    std::vector<uint8_t> nameValue(2), refValue(2), countValue(4);
+    Set<uint16_t>(nameValue, 0, 6);
+    Set<int16_t>(refValue, 0, 1);
+    Set<uint32_t>(countValue, 0, 42);
+    const auto data = MakeRedPackage({0x1111, 0x2222}, names,
+                                     {{1, {{2, 3, nameValue}, {4, 5, refValue}, {7, 8, countValue}}}});
+    RedPackage::Package package;
+    std::string error;
+    CHECK(RedPackage::Read(data, package, error));
+    CHECK(package.refs == (std::vector<uint64_t>{0x1111, 0x2222}));
+    CHECK(package.chunks.size() == 1);
+    if (package.chunks.size() == 1)
+    {
+        const auto& chunk = package.chunks[0];
+        CHECK(chunk.type == "entMeshComponent");
+        CHECK(chunk.fields.contains("name") && chunk.fields.at("name").text == "body");
+        CHECK(chunk.fields.contains("mesh") && chunk.fields.at("mesh").hash == 0x2222);
+        CHECK(chunk.fields.contains("count") && chunk.fields.at("count").number == 42);
+    }
+    CHECK(!RedPackage::Read(Bytes("\x09\x00\x07\x00xxxx"), package, error)); // unsupported version
+    CHECK(!RedPackage::Read({}, package, error));
+}
+
+void TestLooks()
+{
+    const std::string entPath = "base\\v\\v.ent", appPath = "base\\v\\v.app", meshPath = "base\\v\\body.mesh";
+    const std::string picture = "base\\v\\pic_a.xbm", other = "base\\v\\pic_b.xbm";
+    std::unordered_map<uint64_t, std::pair<std::vector<uint8_t>, std::vector<std::vector<uint8_t>>>> files;
+
+    // .ent: e_a -> a, e_b -> b, default e_a
+    {
+        Cr2wBuilder b;
+        const auto app = b.Import(appPath);
+        auto appearance = [&](const char* aName, const char* aAppearance) {
+            return b.Object({{"name", "CName", b.CName(aName)},
+                             {"appearanceResource", "raRef:appearanceAppearanceResource", b.U16(app)},
+                             {"appearanceName", "CName", b.CName(aAppearance)}});
+        };
+        b.Export("entEntityTemplate",
+                 b.Object({{"appearances", "array:entTemplateAppearance",
+                            b.Array({appearance("e_a", "a"), appearance("e_b", "b")})},
+                           {"defaultAppearance", "CName", b.CName("e_a")}}));
+        files[Naming::PathHash(entPath)] = {b.Build(), {}};
+    }
+    // .app: a uses body.mesh@dev, b uses body.mesh with the default mesh appearance (field not written)
+    {
+        Cr2wBuilder b;
+        b.Import(meshPath);
+        b.Export("appearanceAppearanceResource",
+                 b.Object({{"appearances", "array:handle:appearanceAppearanceDefinition",
+                            b.Array({b.Handle(1), b.Handle(2)})}}));
+        b.Export("appearanceAppearanceDefinition",
+                 b.Object({{"name", "CName", b.CName("a")},
+                           {"compiledData", "serializationDeferredDataBuffer", b.U16(1)}}));
+        b.Export("appearanceAppearanceDefinition",
+                 b.Object({{"name", "CName", b.CName("b")},
+                           {"compiledData", "serializationDeferredDataBuffer", b.U16(2)}}));
+        const std::vector<std::string> names{"", "entMeshComponent", "name", "CName", "mesh", "raRef:CMesh", "body",
+                                             "meshAppearance", "dev"};
+        std::vector<uint8_t> component(2), ref(2), devName(2);
+        Set<uint16_t>(component, 0, 6);
+        Set<int16_t>(ref, 0, 0);
+        Set<uint16_t>(devName, 0, 8);
+        const auto withDev = MakeRedPackage({Naming::PathHash(meshPath)}, names,
+                                            {{1, {{2, 3, component}, {4, 5, ref}, {7, 3, devName}}}});
+        const auto withDefault =
+            MakeRedPackage({Naming::PathHash(meshPath)}, names, {{1, {{2, 3, component}, {4, 5, ref}}}});
+        files[Naming::PathHash(appPath)] = {b.Build(), {withDev, withDefault}};
+    }
+    // mesh: material "m" (local 0) shows pic_a, "n" (local 1) shows pic_b. Appearance "dev" uses m, "default" uses n
+    {
+        Cr2wBuilder material0, material1;
+        material0.Import(picture);
+        material1.Import(other);
+        auto list = material0.Build();
+        Cr2wBuilder::Append(list, material1.Build());
+
+        Cr2wBuilder b;
+        auto entry = [&](const char* aName, uint16_t aIndex) {
+            Cr2wBuilder::Fields fields{{"name", "CName", b.CName(aName)}, {"isLocalInstance", "Bool", {1}}};
+            if (aIndex != 0) // the default value is not written
+                fields.insert(fields.begin() + 1, {"index", "Uint16", b.U16(aIndex)});
+            return b.Object(fields);
+        };
+        b.Export("CMesh",
+                 b.Object({{"materialEntries", "array:CMeshMaterialEntry", b.Array({entry("m", 0), entry("n", 1)})},
+                           {"localMaterialBuffer", "meshMeshMaterialBuffer",
+                            b.Object({{"rawData", "DataBuffer", b.U32(0x80000001u)}})},
+                           {"appearances", "array:handle:meshMeshAppearance", b.Array({b.Handle(1), b.Handle(2)})}}));
+        b.Export("meshMeshAppearance", b.Object({{"name", "CName", b.CName("dev")},
+                                                  {"chunkMaterials", "array:CName", b.Array({b.CName("m")})}}));
+        b.Export("meshMeshAppearance", b.Object({{"chunkMaterials", "array:CName", b.Array({b.CName("n")})}}));
+        files[Naming::PathHash(meshPath)] = {b.Build(), {list}};
+    }
+
+    const Chain::Reader read = [&](uint64_t aHash, std::vector<uint8_t>& aMain,
+                                   std::vector<std::vector<uint8_t>>& aBuffers) {
+        const auto it = files.find(aHash);
+        if (it == files.end())
+            return false;
+        aMain = it->second.first;
+        aBuffers = it->second.second;
+        return true;
+    };
+    const auto rows = Looks::Resolve({{entPath, "e_a"}, {entPath, "default"}, {entPath, "e_b"}, {entPath, "e_x"},
+                                      {"base\\v\\missing.ent", "e_a"}},
+                                     read);
+    CHECK(rows.size() == 5);
+    if (rows.size() == 5)
+    {
+        CHECK(rows[0].error.empty() && rows[0].appAppearance == "a" && rows[0].app == appPath);
+        CHECK(rows[0].parts.size() == 1 && rows[0].parts[0].component == "body" && rows[0].parts[0].mesh == meshPath &&
+              rows[0].parts[0].meshAppearance == "dev");
+        CHECK(rows[0].textures == (std::set<std::string>{picture}));
+        CHECK(rows[1].error.empty() && rows[1].appAppearance == "a" && rows[1].textures == rows[0].textures);
+        CHECK(rows[2].error.empty() && rows[2].parts.size() == 1 && rows[2].parts[0].meshAppearance == "default" &&
+              rows[2].textures == (std::set<std::string>{other}));
+        CHECK(!rows[3].error.empty()); // no such appearance
+        CHECK(!rows[4].error.empty()); // no such file
+    }
+}
+
+void TestFindRows()
+{
+    auto row = [](const char* aPicture, const char* aMesh) {
+        Looks::Row r;
+        r.ent = "base\\v\\v.ent";
+        r.app = "base\\v\\v.app";
+        r.parts = {{"body", aMesh, "dev"}};
+        r.textures = {aPicture, "base\\v\\normal.xbm", "engine\\textures\\editor\\white.xbm"};
+        return r;
+    };
+    std::vector<Looks::Row> rows{row("base\\v\\a.xbm", "base\\v\\a.mesh"), row("base\\v\\b.xbm", "base\\v\\b.mesh"),
+                                 row("base\\v\\c.xbm", "base\\v\\c.mesh"), row("base\\v\\a.xbm", "base\\v\\a.mesh")};
+    rows[3].error = "could not be followed";
+    const Detect::IsPicture isPicture = [](const std::string& aPath) { return aPath.find("normal") == std::string::npos; };
+    const std::unordered_set<uint64_t> mod{Naming::PathHash("base\\v\\a.xbm"), Naming::PathHash("base\\v\\b.mesh"),
+                                           Naming::PathHash("base\\v\\normal.xbm"),
+                                           Naming::PathHash("engine\\textures\\editor\\white.xbm")};
+    const auto hits = Detect::FindRows(rows, mod, isPicture);
+    CHECK(hits.size() == 3); // rows 0, 1, 2 (normal.xbm is in every row); row 3 has an error
+    if (hits.size() == 3)
+    {
+        CHECK(hits[0].row == 0 && hits[0].convert && hits[0].pictures == std::vector<std::string>{"base\\v\\a.xbm"});
+        CHECK(hits[0].replaced == (std::vector<std::string>{"base\\v\\a.xbm", "base\\v\\normal.xbm"}));
+        CHECK(hits[1].row == 1 && !hits[1].convert); // only the mesh and the normal map: no picture
+        CHECK(hits[1].replaced == (std::vector<std::string>{"base\\v\\b.mesh", "base\\v\\normal.xbm"}));
+        CHECK(hits[2].row == 2 && !hits[2].convert && hits[2].pictures.empty());
+    }
+    CHECK(Detect::FindRows(rows, {}, isPicture).empty());
+}
+
 void TestNewPath()
 {
     const std::string archive = "archive\\pc\\mod\\Posters.archive";
@@ -506,6 +924,239 @@ void TestConvert()
     CHECK(none.copies.empty() && none.candidates.empty() && none.restore.empty());
 }
 
+void TestChooseOwners()
+{
+    // In load order: A changes x and y, B changes y and z, C changes x and z
+    const auto owners = Convert::ChooseOwners({{"x", "y"}, {"y", "z"}, {"x", "z"}});
+    CHECK(owners.size() == 3);
+    if (owners.size() == 3)
+    {
+        CHECK(owners[0] == (std::set<std::string>{"x", "y"}));
+        CHECK(owners[1] == (std::set<std::string>{"z"}));
+        CHECK(owners[2].empty());
+    }
+    CHECK(Convert::ChooseOwners({}).empty());
+}
+
+void TestTakeOwners()
+{
+    const std::vector<Looks::Row> rows{{.ent = "base\\vm_1.ent", .name = "a_x"}, {.ent = "base\\vm_1.ent", .name = "b_x"}};
+    const std::vector<std::string> categories{"VM-A", "VM-B"};
+    const auto hit = [](const std::string& aPath, const std::string& aReplaced) {
+        Detect::Hit out;
+        out.target = {"Posters", aPath};
+        out.replaced = {aReplaced};
+        out.convert = true;
+        return out;
+    };
+    const auto rowHit = [](size_t aRow, const std::string& aReplaced) {
+        Detect::RowHit out;
+        out.row = aRow;
+        out.replaced = {aReplaced};
+        out.convert = true;
+        return out;
+    };
+    // In load order: M1 and M2 change the poster and row 0, M2 also row 1. M3 is turned off and changes another poster
+    const auto make = [&] {
+        return std::vector<Convert::ModChanges>{
+            {"M1.archive", true, {hit("base\\p.mesh", "base\\p1.xbm")}, {rowHit(0, "base\\a1.xbm")}},
+            {"M2.archive", true, {hit("base\\p.mesh", "base\\p2.xbm")},
+             {rowHit(0, "base\\a2.xbm"), rowHit(1, "base\\b2.xbm")}},
+            {"M3.archive", false, {hit("base\\q.mesh", "base\\q3.xbm")}, {}},
+        };
+    };
+
+    // Vanilla on: nothing is kept, and every hit is still converted
+    auto mods = make();
+    auto owners = Convert::TakeOwners(mods, rows, categories, true);
+    CHECK(owners.keep.empty() && owners.kept.empty() && owners.keptTargets == 0);
+    CHECK(owners.entityChanges);
+    CHECK(mods[0].hits[0].convert && mods[0].rowHits[0].convert && mods[1].rowHits[1].convert);
+
+    // Vanilla off: M1 owns the poster and row 0, M2 owns row 1, M3 owns the other poster
+    mods = make();
+    owners = Convert::TakeOwners(mods, rows, categories, false);
+    CHECK(!mods[0].hits[0].convert && !mods[0].rowHits[0].convert);
+    CHECK(mods[1].hits[0].convert && mods[1].rowHits[0].convert && !mods[1].rowHits[1].convert);
+    CHECK(!mods[2].hits[0].convert);
+    // The files of every owner are left as the game resolves them, those of M3 (turned off) too
+    CHECK(owners.keep == (std::unordered_set<uint64_t>{Naming::PathHash("base\\p1.xbm"), Naming::PathHash("base\\a1.xbm"),
+                                                      Naming::PathHash("base\\b2.xbm"), Naming::PathHash("base\\q3.xbm")}));
+    // Only the owners with convert on get pool entries for the original places
+    CHECK(owners.keptTargets == 3 && owners.kept.size() == 3);
+    CHECK((owners.kept[{"M1.archive", "Posters"}] == std::vector<Pools::Variant>{{"base\\p.mesh", ""}}));
+    CHECK((owners.kept[{"M1.archive", "VM-A"}] == std::vector<Pools::Variant>{{"base\\vm_1.ent", "a_x"}}));
+    CHECK((owners.kept[{"M2.archive", "VM-B"}] == std::vector<Pools::Variant>{{"base\\vm_1.ent", "b_x"}}));
+    CHECK(owners.entityChanges);
+
+    // Entity rows changed only by a mod turned off are no entity changes
+    std::vector<Convert::ModChanges> off{{"M4.archive", false, {}, {rowHit(0, "base\\a4.xbm")}}};
+    CHECK(!Convert::TakeOwners(off, rows, categories, true).entityChanges);
+}
+
+void TestPools()
+{
+    using Pools::Variant;
+    const Variant m1a{"pcx\\m1\\vm_1.ent", "a_x"}, m2a{"pcx\\m2\\vm_1.ent", "a_x"}, keptA{"base\\vm_1.ent", "a_x"};
+    const Pools::Key m1A{"M1.archive", "VM-A"}, m2A{"M2.archive", "VM-A"};
+    Pools::Input input;
+    input.copies[m2A] = {m2a};
+    input.kept[m1A] = {keptA}; // M1 wins the load order and keeps the original place
+    input.entityCategories = {{"VM-A", {keptA}}, {"VM-B", {{"base\\vm_1.ent", "b_x"}}}, {"VM-C", {{"base\\vm_1.ent", "c_x"}}}};
+    input.entityChanges = true;
+    input.irfPools = {{"Vanilla-VM-A", "VM-A", true}, {"Vanilla-VM-B", "VM-B", false}, {"Framework-VM-C", "VM-C", true}};
+
+    // IRF's vanilla pool of A is on: it shows M1 at the original place, so the kept row is not written.
+    // B has no enabled pool: it gets a KeepOn pool. C has another mod's pool
+    auto plan = Pools::Make(input);
+    CHECK(plan.modPools.size() == 1 && plan.modPools[m2A] == std::vector<Variant>{m2a});
+    CHECK(plan.keepOnPools.size() == 1 && plan.keepOnPools.contains("VM-B"));
+
+    // IRF's vanilla pool of A is off: M1's pool gets the vanilla row
+    input.irfPools[0].enabled = false;
+    plan = Pools::Make(input);
+    CHECK(plan.modPools.size() == 2 && plan.modPools[m1A] == std::vector<Variant>{keptA});
+    CHECK(!plan.keepOnPools.contains("VM-A"));
+
+    // The user turned off both of our pools of A: A is left without an enabled pool
+    input.enabled = [](const Pools::Key& aKey) { return aKey.second != "VM-A"; };
+    plan = Pools::Make(input);
+    CHECK(plan.keepOnPools.contains("VM-A") && plan.keepOnPools["VM-A"] == std::vector<Variant>{keptA});
+
+    // No entity changes: no KeepOn pools, even for categories without a pool
+    input.entityChanges = false;
+    CHECK(Pools::Make(input).keepOnPools.empty());
+
+    CHECK(Pools::VanillaPoolName("VendingMachine-A") == "Vanilla-VendingMachine-A");
+
+    // While the game runs: KeepOn pools to turn on where no other enabled pool is left, and off where another enabled
+    // pool came back (the user turned a mod's pool on again in IRF's screen)
+    const auto keepOnName = [](const std::string& aCategory) { return "PropCoexist-KeepOn-" + aCategory; };
+    const std::vector<Pools::IrfPool> files{{"Vanilla-VM-A", "VM-A", false},
+                                            {"PropCoexist-1-M2-VM-A", "VM-A", true},
+                                            {"PropCoexist-KeepOn-VM-A", "VM-A", true}, // A has M2's pool again
+                                            {"PropCoexist-KeepOn-VM-B", "VM-B", false}, // B has no enabled pool
+                                            {"Framework-VM-C", "VM-C", true},
+                                            {"Vanilla-Posters", "Posters", false}};
+    CHECK(Pools::KeepOnChanges(files, input.entityCategories, keepOnName) ==
+          (std::vector<Pools::KeepOnChange>{{"VM-A", false}, {"VM-B", true}}));
+    // A KeepOn pool does not count as covering its own category
+    const std::vector<Pools::IrfPool> onlyKeepOn{{"PropCoexist-KeepOn-VM-A", "VM-A", true},
+                                                 {"PropCoexist-KeepOn-VM-B", "VM-B", true},
+                                                 {"PropCoexist-KeepOn-VM-C", "VM-C", true}};
+    CHECK(Pools::KeepOnChanges(onlyKeepOn, input.entityCategories, keepOnName).empty());
+    CHECK(Pools::KeepOnChanges({}, input.entityCategories, keepOnName) ==
+          (std::vector<Pools::KeepOnChange>{{"VM-A", true}, {"VM-B", true}, {"VM-C", true}}));
+}
+
+void TestConvertRows()
+{
+    // Vanilla: .ent -> .app -> meshA (picA) and meshB (picB). The .app's buffer refers to the meshes by path hash.
+    // The mod replaces picA, which only row e_a shows
+    const std::string ent = "base\\gameplay\\devices\\vm\\vm_1.ent";
+    const std::string app = "base\\gameplay\\devices\\vm\\appearances\\vm.app";
+    const std::string meshA = "base\\environment\\decoration\\vm\\vm_a.mesh";
+    const std::string meshB = "base\\environment\\decoration\\vm\\vm_b.mesh";
+    const std::string picA = "base\\environment\\decoration\\vm\\textures\\vm_a_x.xbm";
+    const std::string picB = "base\\environment\\decoration\\vm\\textures\\vm_b_x.xbm";
+    auto stored = [](std::vector<uint8_t> aMain, std::vector<std::vector<uint8_t>> aBuffers = {}) {
+        Archive::File file;
+        file.segments.push_back({static_cast<uint32_t>(aMain.size()), std::move(aMain)});
+        for (auto& buffer : aBuffers)
+            file.segments.push_back({static_cast<uint32_t>(buffer.size()), std::move(buffer)});
+        return file;
+    };
+    std::vector<uint8_t> appBuffer(24, 0xEE);
+    Set<uint64_t>(appBuffer, 4, Naming::PathHash(meshA));
+    Set<uint64_t>(appBuffer, 13, Naming::PathHash(meshB)); // at any offset
+    std::unordered_map<uint64_t, Archive::File> vanilla;
+    vanilla[Naming::PathHash(ent)] = stored(MakeCr2wWithImports({app}));
+    vanilla[Naming::PathHash(app)] = stored(MakeCr2wWithImports({meshA, meshB}, 1), {appBuffer});
+    // meshA keeps its material as a CR2W file embedded in a buffer (with its own checksums), like the vending meshes
+    auto material = MakeCr2wWithImports({picA});
+    Set<uint32_t>(material, 28, static_cast<uint32_t>(material.size())); // buffersEnd
+    vanilla[Naming::PathHash(meshA)] = stored(MakeCr2wWithImports({}, 1), {material});
+    vanilla[Naming::PathHash(meshB)] = stored(MakeCr2wWithImports({picB}));
+    vanilla[Naming::PathHash(picA)] = stored(Bytes("vanilla a"));
+    vanilla[Naming::PathHash(picB)] = stored(Bytes("vanilla b"));
+    std::unordered_map<uint64_t, Archive::File> mod;
+    mod[Naming::PathHash(picA)] = stored(Bytes("mod a"));
+
+    auto row = [&](const char* aName, const std::string& aMesh, const std::string& aPicture) {
+        Looks::Row r;
+        r.ent = ent;
+        r.name = aName;
+        r.app = app;
+        r.parts = {{"body", aMesh, "dev", {aPicture}}};
+        r.textures = {aPicture};
+        return r;
+    };
+    const std::vector<Looks::Row> rows{row("e_a", meshA, picA), row("e_b", meshB, picB)};
+    const std::unordered_set<uint64_t> modHashes{Naming::PathHash(picA)};
+    const auto hits = Detect::FindRows(rows, modHashes, [](const std::string&) { return true; });
+    CHECK(hits.size() == 1 && hits[0].row == 0 && hits[0].convert);
+
+    auto reader = [](const std::unordered_map<uint64_t, Archive::File>& aFiles) {
+        return [&aFiles](uint64_t aHash, Archive::File& aOut) {
+            const auto it = aFiles.find(aHash);
+            if (it == aFiles.end())
+                return false;
+            aOut = it->second;
+            return true;
+        };
+    };
+    const std::string archive = "archive\\pc\\mod\\Vending.archive";
+    const auto result = Convert::BuildRows(rows, {"VendingMachine-A", "VendingMachine-A"}, hits, archive, reader(mod),
+                                           reader(vanilla));
+    CHECK(result.errors.empty());
+    CHECK(result.copies.size() == 4); // .ent, .app, meshA, picA (not meshB, picB)
+    CHECK(result.restore == (std::vector<uint64_t>{Naming::PathHash(picA)}));
+    const auto newEnt = Naming::NewPath(ent, archive), newApp = Naming::NewPath(app, archive);
+    const auto newMeshA = Naming::NewPath(meshA, archive), newPicA = Naming::NewPath(picA, archive);
+    CHECK(result.candidates.size() == 1);
+    if (result.candidates.size() == 1)
+    {
+        const auto& candidate = result.candidates[0];
+        CHECK(candidate.category == "VendingMachine-A" && candidate.original == ent && candidate.path == newEnt &&
+              candidate.appearance == "e_a");
+    }
+
+    std::unordered_map<uint64_t, const Archive::File*> copies;
+    for (const auto& file : result.copies)
+        copies[file.hash] = &file;
+    std::vector<std::string> imports;
+    std::string error;
+    CHECK(copies.contains(Naming::PathHash(newEnt)) &&
+          Cr2w::ReadImports(copies[Naming::PathHash(newEnt)]->segments[0].data, imports, error) &&
+          imports == (std::vector<std::string>{newApp}));
+    const auto* appCopy = copies.contains(Naming::PathHash(newApp)) ? copies[Naming::PathHash(newApp)] : nullptr;
+    CHECK(appCopy && Cr2w::ReadImports(appCopy->segments[0].data, imports, error) &&
+          imports == (std::vector<std::string>{newMeshA, meshB}));
+    CHECK(appCopy && appCopy->segments.size() == 2);
+    if (appCopy && appCopy->segments.size() == 2)
+    {
+        const auto& buffer = appCopy->segments[1].data;
+        CHECK(Get<uint64_t>(buffer, 4) == Naming::PathHash(newMeshA)); // replaced
+        CHECK(Get<uint64_t>(buffer, 13) == Naming::PathHash(meshB));   // kept
+        // The buffer table holds the checksum of the rewritten buffer
+        const auto& main = appCopy->segments[0].data;
+        const auto bufferTable = Get<uint32_t>(main, 40 + 5 * 12);
+        CHECK(Get<uint32_t>(main, bufferTable + 20) == Crc32(buffer, 0, buffer.size()));
+    }
+    // The embedded material points to the copied picture, and its own header checksum is valid
+    const auto* meshCopy = copies.contains(Naming::PathHash(newMeshA)) ? copies[Naming::PathHash(newMeshA)] : nullptr;
+    CHECK(meshCopy && meshCopy->segments.size() == 2);
+    if (meshCopy && meshCopy->segments.size() == 2)
+    {
+        const auto& embedded = meshCopy->segments[1].data;
+        CHECK(Cr2w::ReadImports(embedded, imports, error) && imports == (std::vector<std::string>{newPicA}));
+        CHECK(Get<uint32_t>(embedded, 32) == HeaderCrc(embedded));
+        CHECK(Get<uint32_t>(embedded, 28) == embedded.size()); // still one file of the same size
+    }
+    CHECK(copies.contains(Naming::PathHash(newPicA)) &&
+          copies[Naming::PathHash(newPicA)]->segments[0].data == Bytes("mod a"));
+}
+
 void TestHasGamma()
 {
     auto names = [](const std::string& aList) { return MakeCr2w(std::string("\0", 1) + aList, 0); };
@@ -541,10 +1192,25 @@ void TestSettings()
     const auto bad = Settings::Parse("max-weight\t0\nmax-weight\tx\n");
     CHECK(bad.errors.size() == 2 && bad.maxWeight == Settings::DefaultMaxWeight);
 
+    // The vanilla switch: off unless a line turns it on
+    CHECK(!parsed.vanilla);
+    CHECK(Settings::Parse("vanilla\t1\n").vanilla);
+    CHECK(!Settings::Parse("vanilla\t1\nvanilla\t0\n").vanilla);
+    const auto badVanilla = Settings::Parse("vanilla\tyes\n");
+    CHECK(!badVanilla.vanilla && badVanilla.errors.size() == 1);
+
     const auto state = Settings::FormatState({{"archive\\pc\\mod\\A.archive", 65, true, {"P-1", "P-2"}},
-                                              {"archive\\pc\\mod\\B.archive", 6, false, {}}});
+                                              {"archive\\pc\\mod\\B.archive", 6, false, {}}},
+                                             true);
     CHECK(state.substr(state.find('\n') + 1) ==
-          "archive\\pc\\mod\\A.archive\t65\t1\tP-1 P-2\narchive\\pc\\mod\\B.archive\t6\t0\t\n");
+          "vanilla\t1\narchive\\pc\\mod\\A.archive\t65\t1\tP-1 P-2\narchive\\pc\\mod\\B.archive\t6\t0\t\n");
+    const auto off = Settings::FormatState({}, false);
+    CHECK(off.substr(off.find('\n') + 1) == "vanilla\t0\n");
+
+    // pools.tsv reads back what it wrote, and skips lines it can't read
+    const std::map<std::string, bool> pools{{"PropCoexist-1-A-Posters", true}, {"PropCoexist-1-A-VM-B", false}};
+    CHECK(Settings::ParsePools(Settings::FormatPools(pools)) == pools);
+    CHECK(Settings::ParsePools("P\t2\n\t1\nP\nQ\t0\r\n") == (std::map<std::string, bool>{{"Q", false}}));
 }
 
 // The FitLines and HidePath checks are copied from AdCoexist (commit f885f45, tests/UnitTests.cpp)
@@ -588,6 +1254,10 @@ void TestReport()
     const auto empty = Report::Compose(Report::Start{});
     CHECK(empty.find("Converted mods: none\n") != std::string::npos);
     CHECK(empty.find("Problems at this start: none\n") != std::string::npos);
+    CHECK(empty.find("Vanilla versions of replaced pictures: off\n") != std::string::npos);
+    Report::Start on;
+    on.vanilla = true;
+    CHECK(Report::Compose(on).find("Vanilla versions of replaced pictures: on\n") != std::string::npos);
 }
 } // namespace
 
@@ -604,8 +1274,16 @@ int main()
     TestTargets();
     TestChain();
     TestHasGamma();
+    TestCr2wTree();
+    TestRedPackage();
+    TestLooks();
+    TestFindRows();
     TestNewPath();
     TestConvert();
+    TestChooseOwners();
+    TestTakeOwners();
+    TestPools();
+    TestConvertRows();
     TestSettings();
     TestReport();
     if (g_failures == 0)

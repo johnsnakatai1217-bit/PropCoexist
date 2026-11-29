@@ -94,6 +94,7 @@ std::string Report::Compose(const Start& aStart)
     out += "IRF: " + aStart.irf + "\n";
     out += "Installed with: " + aStart.modManager + "\n";
     out += "IRF categories: " + aStart.categories + "\n";
+    out += std::string("Vanilla versions of replaced pictures: ") + (aStart.vanilla ? "on" : "off") + "\n";
     out += "Mod archives: " + std::to_string(aStart.modArchives) + "\n";
     out += "This start: " + aStart.result + "\n";
     out += Section("Converted mods:", aStart.converted, ConvertedLength);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.23)
 
-project(PropCoexist VERSION 1.0.0 LANGUAGES CXX)
+project(PropCoexist VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,10 +14,15 @@ set(PROPCOEXIST_CORE
   plugin/src/Chain.cpp
   plugin/src/Convert.cpp
   plugin/src/Cr2w.cpp
+  plugin/src/Cr2wTree.cpp
   plugin/src/Detect.cpp
+  plugin/src/Looks.cpp
   plugin/src/Naming.cpp
   plugin/src/Oodle.cpp
+  plugin/src/Pools.cpp
+  plugin/src/RedPackage.cpp
   plugin/src/Report.cpp
+  plugin/src/Scan.cpp
   plugin/src/Settings.cpp
   plugin/src/Targets.cpp
 )
