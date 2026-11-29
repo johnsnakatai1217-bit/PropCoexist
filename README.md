@@ -24,12 +24,6 @@ PropCoexist covers the props listed in IRF's categories:
 Weapon vending machines and other machines that IRF's categories don't list are not covered. They show the pictures
 of the mod that wins the load order. Support for holograms is planned.
 
-## Upgrading from 1.0.0
-
-By default, PropCoexist no longer shows the vanilla versions of the pictures that your mods replace. The mod that wins
-the load order shows in their place, and the other mods are added as before. To get the 1.0.0 behavior back, check
-**Show vanilla versions of replaced pictures** in the PropCoexist window and restart the game.
-
 ## Getting Started
 
 ### Requirements
